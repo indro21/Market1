@@ -66,6 +66,8 @@ canvas{max-width:100%;height:320px;display:block}
 
 <!-- Chart.js CDN -->
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<!-- SheetJS (XLSX) for Excel import -->
+<script src="https://cdn.sheetjs.com/xlsx-latest/package/dist/xlsx.full.min.js"></script>
 </head>
 <body>
 
@@ -112,6 +114,9 @@ canvas{max-width:100%;height:320px;display:block}
 <div style="margin-top:8px">
 <button onclick="addProduct()">➕ Shto</button>
 <button onclick="exportProductsCSV()">⬇️ Eksporto Produkte (Excel/CSV)</button>
+<!-- import button triggers hidden file input -->
+<button onclick="document.getElementById('importFile').click()">⬆️ Importo Produkte (Excel/CSV)</button>
+<input id="importFile" type="file" accept=".csv, .xls, .xlsx" style="display:none" />
 </div>
 </div>
 <div id="lowStockNotice" class="low-stock-top" style="display:none"></div>
@@ -379,6 +384,7 @@ const topProductsEl = document.getElementById('topProducts');
 const savingsResultEl = document.getElementById('savingsResult');
 const suggestModalEl = document.getElementById('suggestModal');
 const suggestBodyEl = document.getElementById('suggestBody');
+const importFileEl = document.getElementById('importFile');
 
 /* ======= LOGIN ======= */
 function doLogin(){
@@ -756,6 +762,192 @@ function exportProductsCSV(){
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a'); a.href = url; a.download = 'products.csv'; a.click(); URL.revokeObjectURL(url);
+}
+
+/* ======= IMPORT PRODUCTS (CSV / XLSX) ======= */
+
+/*
+  Behavior:
+  - Accepts CSV or Excel (.xls, .xlsx).
+  - For each row maps columns (case-insensitive) to {name, barcode, price, purchase_price, stock}
+  - If product barcode already exists: updates existing product fields (non-empty cells only).
+  - If no barcode provided or not found: adds a new product.
+  - Shows a brief summary modal (added/updated/skipped).
+*/
+
+importFileEl && importFileEl.addEventListener('change', handleImportFile);
+
+function handleImportFile(e){
+  const file = e.target.files && e.target.files[0];
+  if(!file) return;
+  const fname = (file.name || '').toLowerCase();
+  if(fname.endsWith('.csv') || file.type.indexOf('text') !== -1 || fname.endsWith('.txt')){
+    parseCSVFile(file).then(rows => processImportedRows(rows)).catch(err => alert('Gabim gjatë importit CSV: ' + err));
+  } else {
+    // try XLSX
+    parseXLSXFile(file).then(rows => processImportedRows(rows)).catch(err => {
+      console.error(err);
+      alert('Gabim gjatë importit Excel. Sigurohu që skedari të jetë i vlefshëm.');
+    });
+  }
+  // clear input so same file can be chosen again if needed
+  setTimeout(()=> { importFileEl.value = ''; }, 500);
+}
+
+function parseCSVFile(file){
+  return new Promise((resolve,reject) => {
+    const reader = new FileReader();
+    reader.onload = function(ev){
+      try{
+        const text = ev.target.result;
+        const rows = csvTextToRows(text);
+        resolve(rows);
+      }catch(err){ reject(err); }
+    };
+    reader.onerror = function(err){ reject(err); };
+    reader.readAsText(file, 'utf-8');
+  });
+}
+
+function csvTextToRows(text){
+  // robust CSV parser (handles quoted fields with commas and newlines)
+  const rows = [];
+  let cur = [];
+  let field = '';
+  let inQuotes = false;
+  for(let i=0;i<text.length;i++){
+    const ch = text[i];
+    const next = text[i+1];
+    if(inQuotes){
+      if(ch === '"'){
+        if(next === '"'){ field += '"'; i++; } else { inQuotes = false; }
+      } else {
+        field += ch;
+      }
+    } else {
+      if(ch === '"'){ inQuotes = true; }
+      else if(ch === ','){ cur.push(field); field = ''; }
+      else if(ch === '\r'){ continue; }
+      else if(ch === '\n'){ cur.push(field); field = ''; rows.push(cur); cur = []; }
+      else { field += ch; }
+    }
+  }
+  // push last
+  if(inQuotes){
+    // malformed but try to continue
+    cur.push(field);
+    rows.push(cur);
+  } else {
+    if(field !== '' || cur.length > 0){
+      cur.push(field);
+      rows.push(cur);
+    }
+  }
+  // remove empty trailing lines
+  return rows.filter(r => r.join('').trim().length > 0);
+}
+
+function parseXLSXFile(file){
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = function(e){
+      try{
+        const data = new Uint8Array(e.target.result);
+        const workbook = XLSX.read(data, {type:'array'});
+        const firstSheetName = workbook.SheetNames[0];
+        const sheet = workbook.Sheets[firstSheetName];
+        // Convert to array of arrays
+        const rows = XLSX.utils.sheet_to_json(sheet, {header:1, defval:''});
+        // filter empty rows
+        const filtered = rows.filter(r => r.join('').trim().length > 0);
+        resolve(filtered);
+      }catch(err){ reject(err); }
+    };
+    reader.onerror = function(err){ reject(err); };
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+function processImportedRows(rows){
+  if(!rows || rows.length === 0) return alert('Skedari nuk përmban të dhëna.');
+  // First row assumed header if it contains non-numeric values
+  let header = rows[0].map(c => (''+(c||'')).trim().toLowerCase());
+  let dataRows = rows.slice(1);
+  // If header appears numeric (no letters), treat all rows as data and create default header
+  const headerLooksLikeHeader = header.some(h => /[a-zA-Z]/.test(h));
+  if(!headerLooksLikeHeader){
+    // create default header order: name, barcode, price, purchase_price, stock
+    header = ['name','barcode','price','purchase_price','stock'];
+    dataRows = rows;
+  }
+
+  // Map header indices
+  const idx = {};
+  header.forEach((h,i) => {
+    const k = (h || '').replace(/\s+/g,'').toLowerCase();
+    if(k.includes('name') || k.includes('produkt') || k.includes('emri')) idx.name = i;
+    else if(k.includes('barcod') || k.includes('code') || k.includes('barkod')) idx.barcode = i;
+    else if(k === 'price' || k.includes('çmim') || k.includes('pric')) idx.price = i;
+    else if(k.includes('purchase') || k.includes('blerje') || k.includes('cost')) idx.purchase_price = i;
+    else if(k.includes('stock') || k.includes('sasia') || k.includes('qty')) idx.stock = i;
+  });
+
+  // fallback indices if some missing
+  if(idx.name === undefined) idx.name = 0;
+  if(idx.barcode === undefined) idx.barcode = 1;
+  if(idx.price === undefined) idx.price = 2;
+  if(idx.purchase_price === undefined) idx.purchase_price = 3;
+  if(idx.stock === undefined) idx.stock = 4;
+
+  let added = 0, updated = 0, skipped = 0, errors = 0;
+  dataRows.forEach((r, rIndex) => {
+    try{
+      const get = (i) => (r[i] !== undefined ? (''+r[i]).trim() : '');
+      const name = get(idx.name);
+      const barcode = get(idx.barcode);
+      const price = Number(get(idx.price)) || 0;
+      const purchase_price = Number(get(idx.purchase_price)) || 0;
+      const stock = Number(get(idx.stock)) || 0;
+
+      if(!name && !barcode) { skipped++; return; }
+      // If barcode exists in products, update
+      let existing = null;
+      if(barcode) existing = products.find(p => (p.b||'').toString() === barcode.toString());
+      if(!existing && !barcode){
+        // maybe match by name if unique
+        const byName = products.filter(p => (p.n||'').toString().toLowerCase() === (name||'').toString().toLowerCase());
+        if(byName.length === 1) existing = byName[0];
+      }
+
+      if(existing){
+        // update fields if provided (non-empty or >0)
+        if(name) existing.n = name;
+        if(barcode) existing.b = barcode;
+        if(price > 0) existing.p = price;
+        if(purchase_price > 0) existing.purchase_price = purchase_price;
+        if(!isNaN(stock)) existing.s = stock;
+        updated++;
+      } else {
+        // add new product
+        const newProd = { n: name || ('Produkt ' + (products.length+1)), b: barcode || '', p: price || 0, purchase_price: purchase_price || 0, s: stock || 0 };
+        products.push(newProd);
+        added++;
+      }
+    }catch(err){
+      console.error('Import row error', rIndex, err);
+      errors++;
+    }
+  });
+
+  storeProducts();
+  // summary
+  let html = `<div style="color:green;font-weight:700;margin-bottom:6px">Import përfundoi</div>`;
+  html += `<div>Shtuar: <b>${added}</b></div>`;
+  html += `<div>Përditësuar: <b>${updated}</b></div>`;
+  html += `<div>Skipuar (rreshta të zbrazët): <b>${skipped}</b></div>`;
+  if(errors) html += `<div style="color:#b45f00">Gabime: <b>${errors}</b> (shiko console)</div>`;
+  txnTitleEl.textContent = 'Import Produkte';
+  showTxn(html);
 }
 
 /* ======= BILANCI & SUGGESTIONS EVERY 2 DAYS ======= */
